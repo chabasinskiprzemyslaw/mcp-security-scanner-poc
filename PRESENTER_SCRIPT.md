@@ -1,87 +1,86 @@
-# Presenter Script (One Page)
+# Presenter Script (Focused Fleet Flow)
 
 ## Opening (30 sec)
 
-- "This is a local lab demo using OWASP Juice Shop and a local MCP server."
-- "The goal is faster pentest reconnaissance and repeatable validation, not destructive exploitation."
+- "This is a local, safe lab demo with OWASP Juice Shop."
+- "Goal: prove agent + MCP effectiveness on two concrete tasks, not broad one-off scanning."
 
-## Narrative arc
+## Demo narrative
 
-- Manual workflow pain: tool switching, ad-hoc notes, hard-to-repeat steps.
-- Agent + MCP workflow: one conversational loop, deterministic tool calls, immediate evidence capture.
+- Pain today: context switching, inconsistent triage steps, weak evidence capture.
+- Value now: deterministic tool loop, compact proof artifacts, repeatable handoff.
 
-## Demo flow and talking points
-
-## Step 1: Recon in one prompt (2-3 min)
+## Step 1: Broken Access Control triage (3-4 min)
 
 Prompt:
 
 ```text
-Use browser_navigate for http://localhost:3000, then browser_get_content.
-Summarize forms, input fields, URL params, and visible error signals.
+Run access_control_scan with custom targets and blockedStatuses [401,403].
+Then use api_request for suspicious APIs and summarize BAC signals with status evidence.
 ```
 
 Talk track:
 
-- "In one pass, we have structured attack surface context."
-- "This cuts the initial recon time and avoids blind guessing."
+- "Agent tests route and API surfaces quickly with explicit expectations."
+- "api_request gives deterministic HTTP proof in one call."
 
-## Step 2: Controlled payload test (4-5 min)
+## Step 2: Reflected XSS signal workflow (4-5 min)
 
 Prompt:
 
 ```text
-Try safe SQLi-style strings in likely searchable or login-related fields using browser_fill_and_submit.
-After each submit, run browser_get_content and compare changes.
+Navigate to search, capture baseline with browser_get_content,
+test safe XSS payloads with browser_fill_and_submit,
+and after each attempt capture evidence_bundle with networkContains 'search'.
+Return one verdict: Validated signal or Not validated.
 ```
 
 Talk track:
 
-- "The agent iterates quickly and reports behavior, not hype."
-- "We are validating signals, not claiming automatic exploitation."
+- "The loop is payload -> observe -> evidence, consistently."
+- "We are validating signals with artifacts, not auto-claiming exploitability."
 
-## Step 3: Evidence and API visibility (4-5 min)
+## Step 3: Optional challenge progress proof (1-2 min)
 
 Prompt:
 
 ```text
-Capture a screenshot with browser_screenshot label demo-proof.
-Then run browser_get_network_log with count 12 and contains "rest".
-Summarize notable API responses.
+Run juice_challenge_status with nameContains 'xss' and summarize solved/unsolved items.
 ```
 
 Talk track:
 
-- "Now we have artifacts and network traces for a report-ready narrative."
-- "This supports reproducible findings across team members."
+- "This adds objective progress visibility, not just subjective narration."
 
-## Step 4: Close and next actions (2 min)
+## Step 4: Close (1 min)
 
 Prompt:
 
 ```text
-Run browser_close.
-Summarize findings in severity order and list top 3 manual verification steps.
+Run browser_close, then output:
+- Confirmed BAC signals
+- Confirmed reflected-XSS signals
+- Evidence artifacts
+- Top 3 manual follow-up checks
 ```
 
 Talk track:
 
-- "The output is now a prioritized triage list, not just raw logs."
+- "Result is a concise triage package a security team can act on."
 
-## Guardrails to state explicitly
+## Guardrails to say out loud
 
-- Local-only target in a controlled lab.
+- Localhost target only.
 - Safe payload strings only.
 - No destructive actions.
-- Human validation required before any formal finding.
+- Human verification remains mandatory.
 
-## Fallback lines if anything breaks
+## Fallback lines if a step drifts
 
-- "Selector drift is normal; we re-run browser_get_content and adapt selectors."
-- "If state is stale, we run browser_close and restart from browser_navigate."
-- "The workflow remains repeatable even when a page changes."
+- "If browser state is stale, reset with browser_close and retry."
+- "If selectors drift, run browser_get_content and adapt quickly."
+- "The workflow is stable even when UI details change."
 
-## 20-second closing
+## Closing line (20 sec)
 
-- "This stack helps pentesters move from manual browsing to repeatable, evidence-backed recon loops."
-- "The value is speed, consistency, and better handoff quality across security teams."
+- "This is the practical value of MCP for AppSec: faster triage, stronger evidence, and cleaner team handoffs."

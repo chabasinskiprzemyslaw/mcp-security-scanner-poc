@@ -66,6 +66,26 @@ type RouteAccessResult = {
   signal: string;
 };
 
+type AccessControlScanOptions = {
+  routeTargets: string[];
+  apiTargets: string[];
+  blockedStatuses: number[];
+};
+
+type ApiRequestOptions = {
+  method: string;
+  headers: Record<string, string>;
+  jsonBody?: unknown;
+  expectedStatus?: number;
+};
+
+type ChallengeStatusEntry = {
+  id: string | number;
+  name: string;
+  solved: boolean;
+  difficulty: string | number;
+};
+
 const networkLog: NetworkLogEntry[] = [];
 const maxNetworkLogEntries = 200;
 
@@ -108,6 +128,131 @@ function formatFindings(title: string, findings: ScanFinding[], extraInfo: strin
   });
 
   return text;
+}
+
+function truncateText(value: string, maxLength = 800): string {
+  return value.length > maxLength ? `${value.slice(0, maxLength)}...` : value;
+}
+
+function clampInteger(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.trunc(value)));
+}
+
+function normalizeStringArray(value: unknown, maxItems = 30): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value
+    .filter((entry): entry is string => typeof entry === 'string')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+    .slice(0, maxItems);
+}
+
+function normalizeNumberArray(value: unknown, min: number, max: number, maxItems = 20): number[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value
+    .filter((entry): entry is number => typeof entry === 'number' && Number.isFinite(entry))
+    .map((entry) => clampInteger(entry, min, max))
+    .slice(0, maxItems);
+}
+
+function normalizeHeaderMap(value: unknown): Record<string, string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return {};
+  }
+
+  const headers: Record<string, string> = {};
+  Object.entries(value as Record<string, unknown>).forEach(([key, rawValue]) => {
+    if (typeof rawValue === 'string' || typeof rawValue === 'number' || typeof rawValue === 'boolean') {
+      headers[key] = String(rawValue);
+    }
+  });
+
+  return headers;
+}
+
+function toAbsoluteTargetUrl(baseUrl: string, target: string): string {
+  if (/^https?:\/\//i.test(target)) {
+    return target;
+  }
+
+  if (target.startsWith('#')) {
+    return `${baseUrl}/${target}`;
+  }
+
+  if (target.startsWith('/')) {
+    return `${baseUrl}${target}`;
+  }
+
+  return `${baseUrl}/${target}`;
+}
+
+function getFilteredNetworkEntries(requestedCount: number, containsRaw: string): {
+  selected: NetworkLogEntry[];
+  matchingCount: number;
+  contains: string;
+} {
+  const count = clampInteger(requestedCount, 1, 50);
+  const contains = containsRaw.trim().toLowerCase();
+
+  let entries = networkLog;
+  if (contains.length > 0) {
+    entries = entries.filter((entry) => entry.url.toLowerCase().includes(contains));
+  }
+
+  return {
+    selected: entries.slice(-count),
+    matchingCount: entries.length,
+    contains
+  };
+}
+
+function sanitizeScreenshotLabel(label: string | undefined): string {
+  if (typeof label !== 'string') {
+    return 'capture';
+  }
+
+  const trimmed = label.trim();
+  if (trimmed.length === 0) {
+    return 'capture';
+  }
+
+  return trimmed.replace(/[^a-zA-Z0-9-_]/g, '_');
+}
+
+async function saveScreenshot(currentPage: Page, label: string | undefined): Promise<string> {
+  const screenshotDir = join(process.cwd(), 'artifacts');
+  await mkdir(screenshotDir, { recursive: true });
+
+  const sanitizedLabel = sanitizeScreenshotLabel(label);
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const screenshotPath = join(screenshotDir, `${sanitizedLabel}-${timestamp}.png`);
+
+  await currentPage.screenshot({
+    path: screenshotPath,
+    fullPage: true
+  });
+
+  return screenshotPath;
+}
+
+function selectInterestingHeaders(headers: Record<string, string>): string[] {
+  const interesting = ['content-type', 'content-length', 'set-cookie', 'server', 'x-powered-by'];
+  const lines: string[] = [];
+
+  interesting.forEach((name) => {
+    const value = headers[name];
+    if (value) {
+      lines.push(`${name}: ${value}`);
+    }
+  });
+
+  return lines;
 }
 
 async function runXssScan(targetUrl: string, maxPayloads = 12): Promise<string> {
@@ -334,15 +479,29 @@ async function runMisconfigScan(targetUrl: string): Promise<string> {
   return text;
 }
 
-async function runAccessControlScan(baseUrl: string): Promise<string> {
+async function runAccessControlScan(baseUrl: string, options?: Partial<AccessControlScanOptions>): Promise<string> {
   const currentPage = await ensurePage();
   const results: RouteAccessResult[] = [];
+  const info: string[] = [];
+  const apiResults: string[] = [];
 
-  const routeTargets = ['#/administration', '#/accounting', '#/basket'];
-  const apiTargets = ['/rest/user/whoami', '/api/Users', '/rest/basket/1'];
+  const defaultRouteTargets = ['#/administration', '#/accounting', '#/basket'];
+  const defaultApiTargets = ['/rest/user/whoami', '/api/Users', '/rest/basket/1'];
+  const routeTargets = options?.routeTargets && options.routeTargets.length > 0
+    ? options.routeTargets
+    : defaultRouteTargets;
+  const apiTargets = options?.apiTargets && options.apiTargets.length > 0
+    ? options.apiTargets
+    : defaultApiTargets;
+  const blockedStatuses = options?.blockedStatuses && options.blockedStatuses.length > 0
+    ? options.blockedStatuses
+    : [401, 403];
+
+  info.push(`[INFO] Blocked statuses considered: ${blockedStatuses.join(', ')}`);
+  info.push(`[INFO] Route targets: ${routeTargets.length}, API targets: ${apiTargets.length}`);
 
   for (const route of routeTargets) {
-    const targetUrl = `${baseUrl}/${route}`;
+    const targetUrl = toAbsoluteTargetUrl(baseUrl, route);
     try {
       const response = await currentPage.goto(targetUrl, {
         waitUntil: 'domcontentloaded',
@@ -353,13 +512,15 @@ async function runAccessControlScan(baseUrl: string): Promise<string> {
       const title = await currentPage.title();
       const html = (await currentPage.content()).toLowerCase();
       const hasUnauthorizedMarker = html.includes('unauthorized') || html.includes('forbidden') || html.includes('access denied');
+      const status = response?.status() ?? null;
+      const blockedByStatus = status !== null && blockedStatuses.includes(status);
 
       results.push({
         route,
         finalUrl: currentPage.url(),
         title,
-        statusHint: `${response?.status() ?? 'unknown'}`,
-        signal: hasUnauthorizedMarker ? 'blocked' : 'potentially accessible'
+        statusHint: `${status ?? 'unknown'}`,
+        signal: hasUnauthorizedMarker || blockedByStatus ? 'blocked' : 'potentially accessible'
       });
     } catch {
       results.push({
@@ -380,15 +541,22 @@ async function runAccessControlScan(baseUrl: string): Promise<string> {
 
   try {
     for (const apiPath of apiTargets) {
-      const url = `${baseUrl}${apiPath}`;
+      const url = toAbsoluteTargetUrl(baseUrl, apiPath);
+      if (!isAllowedLabUrl(url)) {
+        apiResults.push(`[INFO] Skipped non-local API target: ${url}`);
+        continue;
+      }
+
       try {
         const response = await context.request.get(url, { failOnStatusCode: false, timeout: 12000 });
         const status = response.status();
-        if (status !== 401 && status !== 403) {
-          apiSignals.push(`[SIGNAL] API returned ${status} without explicit auth block: ${url}`);
+        if (!blockedStatuses.includes(status)) {
+          apiSignals.push(`[SIGNAL] API returned ${status} without expected auth block (${blockedStatuses.join(', ')}): ${url}`);
+        } else {
+          apiResults.push(`[INFO] API returned blocked status ${status}: ${url}`);
         }
       } catch {
-        continue;
+        apiResults.push(`[INFO] API request failed: ${url}`);
       }
     }
   } finally {
@@ -396,6 +564,10 @@ async function runAccessControlScan(baseUrl: string): Promise<string> {
   }
 
   let text = `Access Control Scan Results\n${'='.repeat(50)}\n`;
+  info.forEach((line) => {
+    text += `${line}\n`;
+  });
+
   results.forEach((result, index) => {
     text += `${index + 1}. Route ${result.route} => ${result.signal}\n`;
     text += `   statusHint=${result.statusHint}, title=${result.title}\n`;
@@ -409,6 +581,209 @@ async function runAccessControlScan(baseUrl: string): Promise<string> {
     });
   } else {
     text += `\nNo obvious API access-control anomalies detected in quick checks.\n`;
+  }
+
+  if (apiResults.length > 0) {
+    text += `\nAPI Info:\n`;
+    apiResults.forEach((line) => {
+      text += `- ${line}\n`;
+    });
+  }
+
+  return text;
+}
+
+async function runApiRequest(targetUrl: string, options: ApiRequestOptions): Promise<string> {
+  if (!browser) {
+    browser = await chromium.launch({ headless: false, slowMo: 100 });
+  }
+
+  const context = await browser.newContext();
+  const method = options.method.toUpperCase();
+  const allowedMethods = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
+
+  try {
+    if (!allowedMethods.has(method)) {
+      return `API Request Result\n${'='.repeat(50)}\nError: Unsupported method "${method}".`;
+    }
+
+    const headers = { ...options.headers };
+    const requestOptions: {
+      method: string;
+      headers: Record<string, string>;
+      failOnStatusCode: boolean;
+      timeout: number;
+      data?: unknown;
+    } = {
+      method,
+      headers,
+      failOnStatusCode: false,
+      timeout: 20000
+    };
+
+    if (options.jsonBody !== undefined) {
+      requestOptions.data = options.jsonBody;
+      if (!requestOptions.headers['content-type'] && !requestOptions.headers['Content-Type']) {
+        requestOptions.headers['content-type'] = 'application/json';
+      }
+    }
+
+    const response = await context.request.fetch(targetUrl, requestOptions);
+    const status = response.status();
+    const statusText = response.statusText();
+    const responseHeaders = response.headers();
+    const body = await response.text();
+    const headerLines = selectInterestingHeaders(responseHeaders);
+
+    let text = `API Request Result\n${'='.repeat(50)}\n`;
+    text += `Method: ${method}\n`;
+    text += `URL: ${targetUrl}\n`;
+    text += `Status: ${status} ${statusText}\n`;
+
+    if (typeof options.expectedStatus === 'number') {
+      const expected = clampInteger(options.expectedStatus, 100, 599);
+      const signal = status === expected
+        ? `[INFO] Status matched expected value ${expected}.`
+        : `[SIGNAL] Status ${status} did not match expected value ${expected}.`;
+      text += `${signal}\n`;
+    }
+
+    if (headerLines.length > 0) {
+      text += `\nResponse Headers:\n`;
+      headerLines.forEach((line) => {
+        text += `- ${line}\n`;
+      });
+    }
+
+    text += `\nBody Preview:\n${truncateText(body, 900)}\n`;
+    return text;
+  } finally {
+    await context.close();
+  }
+}
+
+async function runJuiceChallengeStatus(
+  baseUrl: string,
+  nameContainsRaw: string,
+  solvedOnly: boolean,
+  limitRaw: number
+): Promise<string> {
+  if (!browser) {
+    browser = await chromium.launch({ headless: false, slowMo: 100 });
+  }
+
+  const context = await browser.newContext();
+
+  try {
+    const url = `${baseUrl}/api/Challenges`;
+    const response = await context.request.get(url, { failOnStatusCode: false, timeout: 15000 });
+    const status = response.status();
+
+    if (status < 200 || status > 299) {
+      return `Juice Shop Challenge Status\n${'='.repeat(50)}\n[SIGNAL] Request failed with status ${status} for ${url}`;
+    }
+
+    const payload = await response.json() as unknown;
+    const data = payload && typeof payload === 'object' ? (payload as { data?: unknown }).data : undefined;
+    const list = Array.isArray(data) ? data : [];
+
+    const challenges: ChallengeStatusEntry[] = list.flatMap((entry) => {
+      if (!entry || typeof entry !== 'object') {
+        return [];
+      }
+
+      const row = entry as Record<string, unknown>;
+      if (typeof row.name !== 'string' || row.name.trim().length === 0) {
+        return [];
+      }
+
+      const id = typeof row.id === 'number' || typeof row.id === 'string' ? row.id : 'n/a';
+      const solved = typeof row.solved === 'boolean' ? row.solved : false;
+      const difficulty = typeof row.difficulty === 'number' || typeof row.difficulty === 'string'
+        ? row.difficulty
+        : 'unknown';
+
+      return [{
+        id,
+        name: row.name.trim(),
+        solved,
+        difficulty
+      }];
+    });
+
+    const nameContains = nameContainsRaw.trim().toLowerCase();
+    let filtered = challenges;
+    if (nameContains.length > 0) {
+      filtered = filtered.filter((entry) => entry.name.toLowerCase().includes(nameContains));
+    }
+    if (solvedOnly) {
+      filtered = filtered.filter((entry) => entry.solved);
+    }
+
+    const limit = clampInteger(limitRaw, 1, 100);
+    const selected = filtered.slice(0, limit);
+
+    let text = `Juice Shop Challenge Status\n${'='.repeat(50)}\n`;
+    text += `[INFO] Source endpoint: ${url}\n`;
+    text += `[INFO] Total challenges returned: ${challenges.length}\n`;
+    text += `[INFO] Filtered results: ${filtered.length}\n`;
+    text += `[INFO] Showing up to: ${limit}\n`;
+
+    if (selected.length === 0) {
+      text += `No matching challenges found for current filter.\n`;
+      return text;
+    }
+
+    selected.forEach((entry, index) => {
+      text += `${index + 1}. id=${entry.id} | solved=${entry.solved ? 'yes' : 'no'} | difficulty=${entry.difficulty}\n`;
+      text += `   name=${entry.name}\n`;
+    });
+
+    return text;
+  } finally {
+    await context.close();
+  }
+}
+
+async function runEvidenceBundle(
+  currentPage: Page,
+  networkContainsRaw: string,
+  networkCountRaw: number,
+  screenshotLabel?: string
+): Promise<string> {
+  const url = currentPage.url();
+  const title = await currentPage.title();
+  const signals = await collectPageSignals(currentPage);
+  const networkSelection = getFilteredNetworkEntries(networkCountRaw, networkContainsRaw);
+  const screenshotPath = screenshotLabel ? await saveScreenshot(currentPage, screenshotLabel) : null;
+
+  let text = `Evidence Bundle\n${'='.repeat(50)}\n`;
+  text += `URL: ${url}\n`;
+  text += `Title: ${title}\n`;
+  text += `Last HTTP Status: ${lastHttpStatus ?? 'unknown'}\n`;
+  text += `Forms: ${signals.formCount}, Inputs: ${signals.inputCount}, Links: ${signals.linkCount}, Alerts/Errors: ${signals.visibleErrors.length}\n`;
+
+  if (signals.visibleErrors.length > 0) {
+    text += `Visible Error/Alert Signals:\n`;
+    signals.visibleErrors.forEach((entry) => {
+      text += `- ${entry}\n`;
+    });
+  }
+
+  if (networkSelection.selected.length === 0) {
+    text += `\nNetwork Entries: none for current filter.\n`;
+  } else {
+    text += `\nNetwork Entries (${networkSelection.selected.length} shown of ${networkSelection.matchingCount} matching`;
+    text += networkSelection.contains.length > 0 ? `, filter="${networkSelection.contains}"` : '';
+    text += `):\n`;
+    networkSelection.selected.forEach((entry, index) => {
+      text += `${index + 1}. [${entry.timestamp}] ${entry.method} ${entry.status} ${entry.statusText} (${entry.resourceType})\n`;
+      text += `   ${entry.url}\n`;
+    });
+  }
+
+  if (screenshotPath) {
+    text += `\nScreenshot: ${screenshotPath}\n`;
   }
 
   return text;
@@ -795,6 +1170,103 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           baseUrl: {
             type: "string",
             description: "Base URL (default http://localhost:3000)."
+          },
+          routeTargets: {
+            type: "array",
+            description: "Optional list of route targets to probe (e.g. [\"#/administration\",\"#/accounting\"]).",
+            items: {
+              type: "string"
+            }
+          },
+          apiTargets: {
+            type: "array",
+            description: "Optional list of API paths/URLs to probe (e.g. [\"/api/Users\",\"/rest/user/whoami\"]).",
+            items: {
+              type: "string"
+            }
+          },
+          blockedStatuses: {
+            type: "array",
+            description: "Optional list of statuses considered blocked (default [401,403]).",
+            items: {
+              type: "number"
+            }
+          }
+        }
+      }
+    },
+    {
+      name: "api_request",
+      description: "Sends a controlled HTTP request to a local target and returns status, key headers, and body preview.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          url: {
+            type: "string",
+            description: "Target URL (localhost/127.0.0.1 only)."
+          },
+          method: {
+            type: "string",
+            description: "HTTP method (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS). Default GET."
+          },
+          headers: {
+            type: "object",
+            description: "Optional request headers map."
+          },
+          jsonBody: {
+            type: "object",
+            description: "Optional JSON body for non-GET requests."
+          },
+          expectedStatus: {
+            type: "number",
+            description: "Optional expected HTTP status for quick mismatch signaling."
+          }
+        },
+        required: ["url"]
+      }
+    },
+    {
+      name: "juice_challenge_status",
+      description: "Fetches Juice Shop challenge progress and returns compact solved/unsolved status lines.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          baseUrl: {
+            type: "string",
+            description: "Base URL (default http://localhost:3000)."
+          },
+          nameContains: {
+            type: "string",
+            description: "Optional case-insensitive filter on challenge name."
+          },
+          solvedOnly: {
+            type: "boolean",
+            description: "If true, returns solved challenges only."
+          },
+          limit: {
+            type: "number",
+            description: "Optional max number of rows to return (default 20, max 100)."
+          }
+        }
+      }
+    },
+    {
+      name: "evidence_bundle",
+      description: "Returns one evidence block: current page signals, filtered network lines, and optional screenshot.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          networkContains: {
+            type: "string",
+            description: "Optional case-insensitive substring filter for network URLs."
+          },
+          networkCount: {
+            type: "number",
+            description: "Optional number of network entries to include (default 12, max 50)."
+          },
+          screenshotLabel: {
+            type: "string",
+            description: "Optional label. If provided, a screenshot is captured and path included."
           }
         }
       }
@@ -959,20 +1431,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
 
-        const label = typeof args?.label === 'string' && args.label.trim().length > 0
-          ? args.label.trim().replace(/[^a-zA-Z0-9-_]/g, '_')
-          : 'capture';
-
-        const screenshotDir = join(process.cwd(), 'artifacts');
-        await mkdir(screenshotDir, { recursive: true });
-
-        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-        const screenshotPath = join(screenshotDir, `${label}-${timestamp}.png`);
-
-        await page.screenshot({
-          path: screenshotPath,
-          fullPage: true
-        });
+        const label = typeof args?.label === 'string' ? args.label : undefined;
+        const screenshotPath = await saveScreenshot(page, label);
 
         return {
           content: [{
@@ -992,15 +1452,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     case "browser_get_network_log": {
       try {
         const requestedCount = typeof args?.count === 'number' ? args.count : 10;
-        const count = Math.max(1, Math.min(50, Math.trunc(requestedCount)));
         const contains = typeof args?.contains === 'string' ? args.contains.trim().toLowerCase() : '';
-
-        let entries = networkLog;
-        if (contains.length > 0) {
-          entries = entries.filter((entry) => entry.url.toLowerCase().includes(contains));
-        }
-
-        const selected = entries.slice(-count);
+        const { selected, matchingCount } = getFilteredNetworkEntries(requestedCount, contains);
 
         if (selected.length === 0) {
           return {
@@ -1011,7 +1464,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
 
-        let text = `Network Log Entries (${selected.length} shown of ${entries.length} matching):\n`;
+        let text = `Network Log Entries (${selected.length} shown of ${matchingCount} matching):\n`;
         selected.forEach((entry, index) => {
           text += `${index + 1}. [${entry.timestamp}] ${entry.method} ${entry.status} ${entry.statusText} (${entry.resourceType})\n`;
           text += `   ${entry.url}\n`;
@@ -1186,7 +1639,101 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
         const parsed = new URL(baseUrlRaw);
         const normalizedBaseUrl = `${parsed.protocol}//${parsed.host}`;
-        const text = await runAccessControlScan(normalizedBaseUrl);
+        const routeTargets = normalizeStringArray(args?.routeTargets, 30);
+        const apiTargets = normalizeStringArray(args?.apiTargets, 30);
+        const blockedStatuses = normalizeNumberArray(args?.blockedStatuses, 100, 599, 10);
+        const text = await runAccessControlScan(normalizedBaseUrl, {
+          routeTargets,
+          apiTargets,
+          blockedStatuses
+        });
+
+        return {
+          content: [{ type: 'text', text }]
+        };
+      } catch (error) {
+        return {
+          content: [{ type: 'text', text: `Error: ${error}` }]
+        };
+      }
+    }
+    case "api_request": {
+      try {
+        const url = args?.url as string | undefined;
+        if (!url) {
+          return {
+            content: [{ type: 'text', text: 'URL parameter is required.' }]
+          };
+        }
+
+        if (!isAllowedLabUrl(url)) {
+          return {
+            content: [{ type: 'text', text: 'Only localhost/127.0.0.1 targets are allowed for this demo scanner.' }]
+          };
+        }
+
+        const method = typeof args?.method === 'string' && args.method.trim().length > 0
+          ? args.method.trim().toUpperCase()
+          : 'GET';
+        const headers = normalizeHeaderMap(args?.headers);
+        const expectedStatus = typeof args?.expectedStatus === 'number' ? args.expectedStatus : undefined;
+        const jsonBody = args?.jsonBody;
+        const text = await runApiRequest(url, {
+          method,
+          headers,
+          jsonBody,
+          expectedStatus
+        });
+
+        return {
+          content: [{ type: 'text', text }]
+        };
+      } catch (error) {
+        return {
+          content: [{ type: 'text', text: `Error: ${error}` }]
+        };
+      }
+    }
+    case "juice_challenge_status": {
+      try {
+        const baseUrlRaw = (args?.baseUrl as string | undefined) ?? 'http://localhost:3000';
+        if (!isAllowedLabUrl(baseUrlRaw)) {
+          return {
+            content: [{ type: 'text', text: 'Only localhost/127.0.0.1 targets are allowed for this demo scanner.' }]
+          };
+        }
+
+        const parsed = new URL(baseUrlRaw);
+        const normalizedBaseUrl = `${parsed.protocol}//${parsed.host}`;
+        const nameContains = typeof args?.nameContains === 'string' ? args.nameContains : '';
+        const solvedOnly = args?.solvedOnly === true;
+        const limit = typeof args?.limit === 'number' ? args.limit : 20;
+        const text = await runJuiceChallengeStatus(normalizedBaseUrl, nameContains, solvedOnly, limit);
+
+        return {
+          content: [{ type: 'text', text }]
+        };
+      } catch (error) {
+        return {
+          content: [{ type: 'text', text: `Error: ${error}` }]
+        };
+      }
+    }
+    case "evidence_bundle": {
+      try {
+        if (!page) {
+          return {
+            content: [{
+              type: 'text',
+              text: 'Browser is not open. Use browser_navigate first.'
+            }]
+          };
+        }
+
+        const networkContains = typeof args?.networkContains === 'string' ? args.networkContains : '';
+        const networkCount = typeof args?.networkCount === 'number' ? args.networkCount : 12;
+        const screenshotLabel = typeof args?.screenshotLabel === 'string' ? args.screenshotLabel : undefined;
+        const text = await runEvidenceBundle(page, networkContains, networkCount, screenshotLabel);
 
         return {
           content: [{ type: 'text', text }]
